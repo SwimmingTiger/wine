@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #ifdef HAVE_SYS_SYSINFO_H
 # include <sys/sysinfo.h>
 #endif
@@ -591,6 +592,10 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
 {
     void *ptr;
 
+#ifdef __OHOS__
+    /* Box64 wrapped mmap does not support MAP_FIXED_NOREPLACE */
+#   undef MAP_FIXED_NOREPLACE
+#endif
 #ifdef MAP_FIXED_NOREPLACE
     ptr = mmap( start, size, prot, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANON | flags, -1, 0 );
 #elif defined(MAP_TRYFIXED)
@@ -1939,9 +1944,21 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
+        /* enable exec on noexec filesystem. Keep JIT on. */
+        prctl( 0x6a6974, 0, 0 );
         if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
         /* exec + write may legitimately fail, in that case fall back to write only */
         if (!(unix_prot & PROT_WRITE)) return -1;
+        /* fall through to regular mprotect without exec */
+    }
+
+    /* for noexec filesystem, activate JIT before PROT_EXEC mprotect */
+    if (unix_prot & PROT_EXEC)
+    {
+        int ret;
+        prctl( 0x6a6974, 0, 0 );
+        ret = mprotect( base, size, unix_prot );
+        return ret;
     }
 
     return mprotect( base, size, unix_prot );
@@ -3170,10 +3187,40 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         end = file_start + file_size;
         if (sec[i].PointerToRawData >= st.st_size ||
             end > ((st.st_size + sector_align) & ~sector_align) ||
-            end < file_start ||
-            map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
-                                VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
-                                removable ) != STATUS_SUCCESS)
+            end < file_start)
+        {
+            ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
+                          debugstr_us(nt_name), sec[i].Name );
+            goto done;
+        }
+
+        /* for executable sections, use anonymous memory to avoid noexec filesystem */
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)
+        {
+            char *sec_addr = (char *)view->base + sec[i].VirtualAddress;
+            size_t sec_offset = sec[i].VirtualAddress & host_page_mask;
+            size_t sec_map_size = ROUND_SIZE( sec[i].VirtualAddress, file_size, host_page_mask );
+
+            prctl( 0x6a6974, 0, 0 );
+            if (mmap( sec_addr - sec_offset, sec_map_size + sec_offset,
+                      PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0 ) == MAP_FAILED)
+            {
+                prctl( 0x6a6974, 0, 1 );
+                ERR_(module)( "Could not map %s section %.8s with anon mmap\n",
+                              debugstr_us(nt_name), sec[i].Name );
+                goto done;
+            }
+            prctl( 0x6a6974, 0, 1 );
+            if (pread( fd, sec_addr, file_size, file_start ) != (ssize_t)file_size)
+            {
+                ERR_(module)( "Could not read %s section %.8s\n",
+                              debugstr_us(nt_name), sec[i].Name );
+                goto done;
+            }
+        }
+        else if (map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+                                     VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
+                                     removable ) != STATUS_SUCCESS)
         {
             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
                           debugstr_us(nt_name), sec[i].Name );
@@ -4136,7 +4183,7 @@ struct thread_data *virtual_alloc_thread_data(void)
 {
     NTSTATUS status;
     sigset_t sigset;
-    struct file_view *view;
+    struct file_view *view = NULL;
     struct thread_data *data = NULL;
     SIZE_T size = signal_stack_mask + 1 + kernel_stack_size;
 
@@ -4155,6 +4202,21 @@ struct thread_data *virtual_alloc_thread_data(void)
 #endif
         VIRTUAL_DEBUG_DUMP_VIEW( view );
     }
+#ifdef __OHOS__
+    /* Box64 doesn't support map_view, fall back to anon_mmap */
+    else
+    {
+        data = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+        if (data != MAP_FAILED)
+        {
+            data->request_fd = -1;
+            data->reply_fd   = -1;
+            data->wait_fd[0] = -1;
+            data->wait_fd[1] = -1;
+            data->alert_fd   = -1;
+        }
+    }
+#endif
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return data;
 }
@@ -5146,9 +5208,6 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     {
         base = NULL;
         size = ROUND_SIZE( 0, size, page_mask );
-#ifdef _WIN64
-        if (is_wow64() && (!limit_high || limit_high > limit_4g)) limit_low = limit_4g;
-#endif
     }
 
     /* Compute the alloc type flags */
