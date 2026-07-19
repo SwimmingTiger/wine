@@ -501,6 +501,14 @@ do
         AS_VAR_SET([${wine_arch}_DELAYLOADFLAG],["-Wl,-delayload,"])
         AS_VAR_APPEND([${wine_arch}_EXTRACFLAGS],[" $llvm_extra_cflags"])
         AS_VAR_APPEND([${wine_arch}_LDFLAGS],[" $llvm_extra_ldflags"])
+        dnl When --no-default-config suppresses default include paths,
+        dnl add back the mingw include directory for GL/gl.h etc.
+        case " $llvm_extra_cflags " in
+          *" --no-default-config "*)
+            mingw_inc=`$CC -E -x c - -v 2>&1 < /dev/null | grep '^ /.*w64-mingw32/include$' | sed 's/^ *//' | sed 1q`
+            test -n "$mingw_inc" && AS_VAR_APPEND([${wine_arch}_EXTRACFLAGS],[" -I$mingw_inc"])
+            ;;
+        esac
         CFLAGS="$CFLAGS $llvm_extra_cflags $llvm_cflags"
         CXXFLAGS="$CXXFLAGS $llvm_extra_cflags $llvm_cflags"
     else
